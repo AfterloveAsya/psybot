@@ -118,8 +118,11 @@ class KeepAliveServer:
 class SelfMonitor:
     """Self-monitoring and health maintenance"""
     
-    def __init__(self, health_url: str = "http://127.0.0.1:8081/health"):
-        self.health_url = health_url
+    def __init__(self, health_url: Optional[str] = None):
+        port = os.getenv("PORT", "8081")
+        self.health_url = health_url or os.getenv(
+            "HEALTH_URL", f"http://127.0.0.1:{port}/health"
+        )
         self.check_interval = 300  # 5 minutes
         self.last_self_ping = None
         
@@ -1797,7 +1800,7 @@ def start_keep_alive():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         
-        server = KeepAliveServer(port=8081)
+        server = KeepAliveServer(port=int(os.getenv("PORT", "8081")))
         try:
             loop.run_until_complete(server.start_server())
         except Exception as e:
