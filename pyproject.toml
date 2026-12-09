@@ -1,0 +1,9 @@
+[project]
+name = "psybot"
+version = "1.1.0"
+description = "Telegram psychology bot with tests, Telegram Stars and YooKassa payments"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.8.0",
+    "python-dotenv>=1.0.0",
+]
