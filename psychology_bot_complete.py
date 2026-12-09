@@ -100,7 +100,9 @@ PLAN_DAYS_PER_MONTH = 30
 
 
 def plan_per_month_rub(plan: Dict[str, Any]) -> int:
-    return round(plan["rub"] / plan["months"])
+    # Truncate (not round) so the displayed price never exceeds the real one:
+    # 3490 / 12 = 290.8 -> "290 ₽/мес", matching the published tariff.
+    return plan["rub"] // plan["months"]
 
 
 def plan_days(plan: Dict[str, Any]) -> int:
