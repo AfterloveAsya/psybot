@@ -22,9 +22,6 @@ OPTIONAL = {
     "YOOKASSA_SHOP_ID": "shopId магазина ЮKassa",
     "YOOKASSA_SECRET_KEY": "секретный ключ ЮKassa",
     "YOOKASSA_RETURN_URL": "URL возврата после оплаты",
-    "PREMIUM_PRICE_RUB": "цена премиума в рублях",
-    "PREMIUM_PRICE_STARS": "цена премиума в Telegram Stars",
-    "PREMIUM_DAYS": "длительность премиума, дней",
     "FREE_MESSAGES_PER_DAY": "бесплатных сообщений ИИ в день",
     "DATA_DIR": "папка для subscriptions/payments/usage JSON",
     "PORT": "порт keep-alive сервера",
@@ -32,9 +29,6 @@ OPTIONAL = {
 
 DEFAULTS = {
     "YOOKASSA_RETURN_URL": "https://t.me",
-    "PREMIUM_PRICE_RUB": "299",
-    "PREMIUM_PRICE_STARS": "150",
-    "PREMIUM_DAYS": "30",
     "FREE_MESSAGES_PER_DAY": "10",
     "DATA_DIR": "data",
     "PORT": "8081",

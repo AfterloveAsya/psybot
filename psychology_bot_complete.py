@@ -10,6 +10,7 @@ import aiohttp
 import json
 import logging
 import os
+import random
 import signal
 import sys
 import time
@@ -22,6 +23,22 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional
 from dotenv import load_dotenv
 from aiohttp import web, ClientSession
+
+from tests_data import (
+    LUSCHER_COLORS,
+    _BAI_QUESTIONS,
+    _BHS_OPTS,
+    _BHS_QUESTIONS,
+    _DASS21_OPTS,
+    _DASS21_QUESTIONS,
+    _DASS_NORMS,
+    _GAD7_QUESTIONS,
+    _PTGI_QUESTIONS,
+    TESTS_MENU,
+    compute_score,
+    das_level,
+    test_level,
+)
 
 # Load environment variables
 load_dotenv()
@@ -37,7 +54,57 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_VERSION = "1.2.0"
+BOT_VERSION = "1.3.0"
+
+# ---------------------------------------------------------------------------
+# Subscription plans
+#
+# Base price: 1 month = 490 ₽. The longer plans keep the same discount for
+# Telegram Stars, converted at 2 ₽ per star and rounded to a nice number:
+#   490 ₽ = 245 ⭐, 1290 ₽ = 645 ⭐, 2190 ₽ = 1100 ⭐, 3490 ₽ = 1750 ⭐
+# Effective discount vs 245 ⭐/month is −12%, −25% и −40%.
+# ---------------------------------------------------------------------------
+SUBSCRIPTION_PLANS: Dict[str, Dict[str, Any]] = {
+    "1m": {
+        "title": "1 месяц",
+        "months": 1,
+        "rub": 490,
+        "stars": 245,
+        "discount": "",
+    },
+    "3m": {
+        "title": "3 месяца",
+        "months": 3,
+        "rub": 1290,
+        "stars": 645,
+        "discount": "−12%",
+    },
+    "6m": {
+        "title": "6 месяцев",
+        "months": 6,
+        "rub": 2190,
+        "stars": 1100,
+        "discount": "−25%",
+    },
+    "12m": {
+        "title": "12 месяцев",
+        "months": 12,
+        "rub": 3490,
+        "stars": 1750,
+        "discount": "−40%",
+    },
+}
+PLAN_ORDER: List[str] = ["1m", "3m", "6m", "12m"]
+DEFAULT_PLAN_ID = "1m"
+PLAN_DAYS_PER_MONTH = 30
+
+
+def plan_per_month_rub(plan: Dict[str, Any]) -> int:
+    return round(plan["rub"] / plan["months"])
+
+
+def plan_days(plan: Dict[str, Any]) -> int:
+    return plan["months"] * PLAN_DAYS_PER_MONTH
 
 
 class KeepAliveServer:
@@ -689,20 +756,19 @@ class CompletePsychologyBot:
         self.yookassa_shop_id = os.getenv("YOOKASSA_SHOP_ID", "").strip()
         self.yookassa_secret_key = os.getenv("YOOKASSA_SECRET_KEY", "").strip()
         self.yookassa_return_url = os.getenv("YOOKASSA_RETURN_URL", "https://t.me").strip()
-        self.premium_price_rub = int(os.getenv("PREMIUM_PRICE_RUB", "299"))
-        self.premium_price_stars = int(os.getenv("PREMIUM_PRICE_STARS", "150"))
-        self.premium_days = int(os.getenv("PREMIUM_DAYS", "30"))
         self.free_messages_per_day = int(os.getenv("FREE_MESSAGES_PER_DAY", "10"))
 
-        # Persistent storage (subscriptions, payments, daily limits)
+        # Persistent storage (subscriptions, payments, daily limits, test results)
         self.data_dir = Path(os.getenv("DATA_DIR", "data"))
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.payments_file = self.data_dir / "payments.json"
         self.subscriptions_file = self.data_dir / "subscriptions.json"
         self.usage_file = self.data_dir / "usage.json"
+        self.test_results_file = self.data_dir / "test_results.json"
         self.payments = self._load_json(self.payments_file)
         self.subscriptions = self._load_json(self.subscriptions_file)
         self.usage = self._load_json(self.usage_file)
+        self.test_results = self._load_json(self.test_results_file)
         self.yookassa_task = None
         
         # HTTP session
@@ -855,7 +921,17 @@ class CompletePsychologyBot:
         try:
             session = await self.get_session()
             async with session.post(f"{self.telegram_url}/editMessageText", json=data) as response:
-                return response.status == 200
+                if response.status == 200:
+                    return True
+                body = await response.text()
+                logger.warning(f"editMessageText failed ({response.status}): {body[:300]}")
+                if response.status == 400 and "parse" in body.lower() and data.get("parse_mode"):
+                    data.pop("parse_mode", None)
+                    async with session.post(
+                        f"{self.telegram_url}/editMessageText", json=data
+                    ) as retry:
+                        return retry.status == 200
+                return False
         except Exception as e:
             logger.warning(f"Error editing message: {e}")
             return False
@@ -906,7 +982,7 @@ class CompletePsychologyBot:
         """Register the command list shown in Telegram's menu button"""
         commands = [
             {"command": "menu", "description": "Главное меню"},
-            {"command": "tests", "description": "Тесты (шкала Бека)"},
+            {"command": "tests", "description": "Тесты и опросники"},
             {"command": "pay", "description": "Оплата и подписка"},
             {"command": "help", "description": "Справка"},
             {"command": "clear", "description": "Очистить историю"},
@@ -963,7 +1039,7 @@ class CompletePsychologyBot:
 
     def grant_premium(self, user_id: int, days: Optional[int] = None, source: str = "") -> datetime:
         """Extend the user's premium subscription"""
-        days = days or self.premium_days
+        days = days or PLAN_DAYS_PER_MONTH
         current = self.premium_until(user_id)
         start = current if current and current > datetime.now() else datetime.now()
         until = start + timedelta(days=days)
@@ -1022,19 +1098,39 @@ class CompletePsychologyBot:
         }
 
     def tests_menu_keyboard(self) -> Dict[str, Any]:
-        return {
-            "inline_keyboard": [
-                [{"text": "📋 Тест Бека (депрессия, 21 вопрос)", "callback_data": "test:beck"}],
-                [{"text": "◀️ В главное меню", "callback_data": "menu:main"}],
-            ]
-        }
+        rows: List[List[Dict[str, Any]]] = [
+            [{"text": "🧪 Шкала депрессии Бека (BDI-21)", "callback_data": "test:beck"}],
+        ]
+        for tid in ("bai", "bhs", "gad7", "ptgi", "dass21", "luscher"):
+            info = TESTS_MENU[tid]
+            rows.append([{"text": info["name"], "callback_data": f"t:start:{tid}"}])
+        rows.append([{"text": "◀️ В главное меню", "callback_data": "menu:main"}])
+        return {"inline_keyboard": rows}
 
     def payments_menu_keyboard(self, user_id: int) -> Dict[str, Any]:
+        rows: List[List[Dict[str, Any]]] = []
+        for pid in PLAN_ORDER:
+            plan = SUBSCRIPTION_PLANS[pid]
+            suffix = f" · {plan['discount']}" if plan["discount"] else ""
+            rows.append(
+                [
+                    {
+                        "text": f"{plan['title']} — {plan['rub']} ₽{suffix}",
+                        "callback_data": f"plan:{pid}",
+                    }
+                ]
+            )
+        rows.append([{"text": "🔄 Проверить оплату", "callback_data": "pay:check"}])
+        rows.append([{"text": "◀️ В главное меню", "callback_data": "menu:main"}])
+        return {"inline_keyboard": rows}
+
+    def plan_keyboard(self, plan_id: str) -> Dict[str, Any]:
+        plan = SUBSCRIPTION_PLANS.get(plan_id) or SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID]
         rows: List[List[Dict[str, Any]]] = [
             [
                 {
-                    "text": f"⭐ Telegram Stars — {self.premium_price_stars} ⭐",
-                    "callback_data": "pay:stars",
+                    "text": f"⭐ Telegram Stars — {plan['stars']} ⭐",
+                    "callback_data": f"buy:stars:{plan_id}",
                 }
             ]
         ]
@@ -1042,8 +1138,8 @@ class CompletePsychologyBot:
             rows.append(
                 [
                     {
-                        "text": f"💳 Карта / СБП — {self.premium_price_rub} ₽",
-                        "callback_data": "pay:yookassa",
+                        "text": f"💳 Карта / СБП — {plan['rub']} ₽",
+                        "callback_data": f"buy:yoo:{plan_id}",
                     }
                 ]
             )
@@ -1052,12 +1148,11 @@ class CompletePsychologyBot:
                 [
                     {
                         "text": "💳 Карта / СБП (не настроено)",
-                        "callback_data": "pay:yookassa_unavailable",
+                        "callback_data": f"buy:yoo_unavailable:{plan_id}",
                     }
                 ]
             )
-        rows.append([{"text": "🔄 Проверить оплату", "callback_data": "pay:check"}])
-        rows.append([{"text": "◀️ В главное меню", "callback_data": "menu:main"}])
+        rows.append([{"text": "◀️ К тарифам", "callback_data": "menu:pay"}])
         return {"inline_keyboard": rows}
 
     def main_menu_text(self, username: str, user_id: int) -> str:
@@ -1066,7 +1161,7 @@ class CompletePsychologyBot:
             f"👋 **Привет, {safe_name}!**\n\n"
             "Я — бот психологической поддержки на основе гештальт-терапии и КПТ.\n\n"
             "Выберите раздел:\n"
-            "🧪 **Тесты** — тест Бека и другие инструменты самооценки\n"
+            "🧪 **Тесты** — 7 психологических опросников\n"
             "💳 **Оплата** — премиум-подписка за Telegram Stars или картой/СБП\n"
             "💬 **Поговорить** — свободный диалог с ИИ-психологом\n"
             "🧘 **Упражнения** — дыхательные и релаксационные техники\n"
@@ -1075,12 +1170,17 @@ class CompletePsychologyBot:
         )
 
     def tests_menu_text(self) -> str:
-        return (
-            "🧪 **Тесты**\n\n"
-            "📋 **Тест Бека (BDI)** — 21 вопрос, скрининг симптомов депрессии.\n"
-            "Результат носит информационный характер и не является диагнозом.\n\n"
-            "Выберите тест:"
-        )
+        lines = [
+            "🧪 **Тесты и опросники**\n",
+            "Выберите тест. Результаты помогают лучше понять своё состояние,",
+            "но **не являются диагнозом**.\n",
+        ]
+        for tid in ("bai", "bhs", "gad7", "ptgi", "dass21", "luscher"):
+            info = TESTS_MENU[tid]
+            lines.append(f"• **{info['name']}** — {info['desc']}")
+        lines.append("")
+        lines.append("Выберите тест:")
+        return "\n".join(lines)
 
     def payments_menu_text(self, user_id: int) -> str:
         if self.has_premium(user_id):
@@ -1088,17 +1188,53 @@ class CompletePsychologyBot:
         else:
             left = self.ai_messages_left(user_id) or 0
             status = f"🆓 Бесплатный тариф — осталось {left} сообщений ИИ сегодня"
-        return (
-            "💳 **Премиум-подписка**\n\n"
-            f"Статус: {status}\n\n"
-            f"**Что даёт премиум на {self.premium_days} дней:**\n"
-            "• ♾ Безлимитный диалог с ИИ-психологом\n"
-            "• 🚀 Приоритетные ответы\n"
-            "• 💙 Поддержка развития проекта\n\n"
-            f"**Стоимость:** {self.premium_price_stars} ⭐ Telegram Stars "
-            f"или {self.premium_price_rub} ₽ картой / СБП\n\n"
-            "Выберите способ оплаты:"
-        )
+        lines = [
+            "💳 **Премиум-подписка**\n",
+            f"Статус: {status}\n",
+            "**Что даёт премиум:**",
+            "• ♾ Безлимитный диалог с ИИ-психологом",
+            "• 🚀 Приоритетные ответы",
+            "• 💙 Поддержка развития проекта\n",
+            "**Тарифы:**",
+        ]
+        for pid in PLAN_ORDER:
+            plan = SUBSCRIPTION_PLANS[pid]
+            per_month = plan_per_month_rub(plan)
+            discount = f" · скидка {plan['discount']}" if plan["discount"] else ""
+            lines.append(
+                f"• **{plan['title']}** — {plan['rub']} ₽ "
+                f"(≈ {per_month} ₽/мес){discount} · {plan['stars']} ⭐"
+            )
+        lines.append("")
+        lines.append("Выберите тариф:")
+        return "\n".join(lines)
+
+    def plan_text(self, plan_id: str) -> str:
+        plan = SUBSCRIPTION_PLANS.get(plan_id) or SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID]
+        per_month = plan_per_month_rub(plan)
+        stars_per_month = round(plan["stars"] / plan["months"])
+        base_month = SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID]
+        rub_saved = base_month["rub"] * plan["months"] - plan["rub"]
+        stars_saved = base_month["stars"] * plan["months"] - plan["stars"]
+        lines = [
+            f"💳 **Тариф «{plan['title']}»**\n",
+            f"• Срок: **{plan['months']} мес.** ({plan_days(plan)} дней)",
+            f"• Цена: **{plan['rub']} ₽** ≈ {per_month} ₽/мес",
+            f"• Telegram Stars: **{plan['stars']} ⭐** ≈ {stars_per_month} ⭐/мес",
+        ]
+        if plan["discount"]:
+            lines.append(
+                f"• Скидка: **{plan['discount']}** "
+                f"(экономия {rub_saved} ₽ или {stars_saved} ⭐)"
+            )
+        else:
+            lines.append("• Базовая цена без скидки")
+        lines += [
+            "",
+            "Премиум даёт безлимитный диалог с ИИ-психологом.",
+            "Выберите способ оплаты:",
+        ]
+        return "\n".join(lines)
     
     async def send_typing_action(self, chat_id: int):
         """Send typing action"""
@@ -1169,23 +1305,42 @@ class CompletePsychologyBot:
             return "Извините, произошла техническая ошибка."
     
     # ---------- Telegram Stars ----------
-    async def send_stars_invoice(self, chat_id: int, user_id: int) -> bool:
-        """Send a Telegram Stars (XTR) invoice for the premium subscription"""
-        payload = f"premium_stars:{user_id}:{uuid.uuid4().hex[:10]}"
+    @staticmethod
+    def _stars_payload(plan_id: str, user_id: int) -> str:
+        return f"premium_stars:{plan_id}:{user_id}:{uuid.uuid4().hex[:10]}"
+
+    @staticmethod
+    def _parse_stars_payload(payload: str) -> Optional[str]:
+        """Return plan_id from invoice payload, or None if it is not ours"""
+        if not payload.startswith("premium_stars:"):
+            return None
+        parts = payload.split(":")
+        # New format: premium_stars:<plan_id>:<user_id>:<nonce>
+        # Legacy format (v1.2.0): premium_stars:<user_id>:<nonce>
+        if len(parts) >= 3 and parts[1] in SUBSCRIPTION_PLANS:
+            return parts[1]
+        if len(parts) >= 2 and parts[1].isdigit():
+            return DEFAULT_PLAN_ID
+        return None
+
+    async def send_stars_invoice(self, chat_id: int, user_id: int, plan_id: str = DEFAULT_PLAN_ID) -> bool:
+        """Send a Telegram Stars (XTR) invoice for the chosen subscription plan"""
+        plan = SUBSCRIPTION_PLANS.get(plan_id) or SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID]
+        payload = self._stars_payload(plan_id, user_id)
         data = {
             "chat_id": chat_id,
-            "title": "Psybot Premium",
+            "title": f"Psybot Premium — {plan['title']}",
             "description": (
-                f"Премиум-подписка на {self.premium_days} дней: "
-                "безлимитный диалог с ИИ-психологом."
+                f"Премиум-подписка на {plan['months']} мес. "
+                f"({plan_days(plan)} дней): безлимитный диалог с ИИ-психологом."
             ),
             "payload": payload,
             "provider_token": "",
             "currency": "XTR",
             "prices": [
                 {
-                    "label": f"Premium {self.premium_days} дней",
-                    "amount": self.premium_price_stars,
+                    "label": f"Premium {plan['title']}",
+                    "amount": plan["stars"],
                 }
             ],
         }
@@ -1205,11 +1360,9 @@ class CompletePsychologyBot:
         payload = pre_checkout_query.get("invoice_payload", "")
         amount = pre_checkout_query.get("total_amount")
         currency = pre_checkout_query.get("currency")
-        if (
-            payload.startswith("premium_stars:")
-            and currency == "XTR"
-            and amount == self.premium_price_stars
-        ):
+        plan_id = self._parse_stars_payload(payload)
+        plan = SUBSCRIPTION_PLANS.get(plan_id or "")
+        if plan and currency == "XTR" and amount == plan["stars"]:
             await self.answer_pre_checkout_query(pre_checkout_query["id"], True)
         else:
             logger.warning(f"Rejected pre-checkout: {payload} {amount} {currency}")
@@ -1225,37 +1378,52 @@ class CompletePsychologyBot:
         payload = payment.get("invoice_payload", "")
         charge_id = payment.get("telegram_payment_charge_id", "")
 
-        if not payload.startswith("premium_stars:"):
+        plan_id = self._parse_stars_payload(payload)
+        if not plan_id:
             logger.warning(f"Unknown successful_payment payload: {payload}")
             return
 
-        until = self.grant_premium(user_id, source=f"stars:{charge_id}")
+        plan = SUBSCRIPTION_PLANS[plan_id]
+        until = self.grant_premium(
+            user_id, days=plan_days(plan), source=f"stars:{plan_id}:{charge_id}"
+        )
         await self.send_message(
             chat_id,
             "⭐ **Спасибо за поддержку!**\n\n"
-            f"Оплата Telegram Stars получена.\n"
+            f"Оплата Telegram Stars получена ({plan['stars']} ⭐).\n"
+            f"Тариф: **{plan['title']}**\n"
             f"Премиум активирован до **{until.strftime('%d.%m.%Y %H:%M')}**.\n\n"
             "Теперь диалог с ИИ-психологом без ограничений.",
             self.main_menu_keyboard(),
         )
-        logger.info(f"Stars payment: user={user_id} charge={charge_id} until={until.isoformat()}")
+        logger.info(
+            f"Stars payment: user={user_id} plan={plan_id} charge={charge_id} "
+            f"until={until.isoformat()}"
+        )
 
     # ---------- YooKassa ----------
     def _yookassa_auth_header(self) -> str:
         raw = f"{self.yookassa_shop_id}:{self.yookassa_secret_key}".encode("utf-8")
         return "Basic " + base64.b64encode(raw).decode("ascii")
 
-    async def create_yookassa_payment(self, user_id: int, chat_id: int):
+    async def create_yookassa_payment(
+        self, user_id: int, chat_id: int, plan_id: str = DEFAULT_PLAN_ID
+    ):
         """Create a YooKassa payment and return (payment_id, confirmation_url)"""
         if not (self.yookassa_shop_id and self.yookassa_secret_key):
             return None, None
 
+        plan = SUBSCRIPTION_PLANS.get(plan_id) or SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID]
         payload = {
-            "amount": {"value": f"{self.premium_price_rub}.00", "currency": "RUB"},
+            "amount": {"value": f"{plan['rub']}.00", "currency": "RUB"},
             "capture": True,
             "confirmation": {"type": "redirect", "return_url": self.yookassa_return_url},
-            "description": f"Psybot Premium на {self.premium_days} дней",
-            "metadata": {"user_id": str(user_id), "chat_id": str(chat_id)},
+            "description": f"Psybot Premium — {plan['title']} ({plan_days(plan)} дней)",
+            "metadata": {
+                "user_id": str(user_id),
+                "chat_id": str(chat_id),
+                "plan_id": plan_id,
+            },
         }
         headers = {
             "Authorization": self._yookassa_auth_header(),
@@ -1281,14 +1449,17 @@ class CompletePsychologyBot:
                 self.payments[payment_id] = {
                     "user_id": user_id,
                     "chat_id": chat_id,
-                    "amount": self.premium_price_rub,
+                    "amount": plan["rub"],
                     "currency": "RUB",
                     "status": data.get("status", "pending"),
                     "kind": "yookassa",
+                    "plan_id": plan_id,
                     "created": datetime.now().isoformat(timespec="seconds"),
                 }
                 self._save_json(self.payments_file, self.payments)
-                logger.info(f"YooKassa payment created: {payment_id} user={user_id}")
+                logger.info(
+                    f"YooKassa payment created: {payment_id} user={user_id} plan={plan_id}"
+                )
                 return payment_id, url
         except Exception as e:
             logger.error(f"Error creating YooKassa payment: {e}")
@@ -1319,11 +1490,18 @@ class CompletePsychologyBot:
 
         if status == "succeeded" and not info.get("credited"):
             info["credited"] = True
-            until = self.grant_premium(info["user_id"], source=f"yookassa:{payment_id}")
+            plan_id = info.get("plan_id") or DEFAULT_PLAN_ID
+            plan = SUBSCRIPTION_PLANS.get(plan_id) or SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID]
+            until = self.grant_premium(
+                info["user_id"],
+                days=plan_days(plan),
+                source=f"yookassa:{plan_id}:{payment_id}",
+            )
             if notify:
                 await self.send_message(
                     info["chat_id"],
                     "✅ **Оплата получена!**\n\n"
+                    f"Тариф: **{plan['title']}**\n"
                     f"Премиум активирован до **{until.strftime('%d.%m.%Y %H:%M')}**.\n"
                     "Спасибо за поддержку проекта! 💙",
                     self.main_menu_keyboard(),
@@ -1355,6 +1533,517 @@ class CompletePsychologyBot:
             except Exception as e:
                 logger.warning(f"YooKassa polling error: {e}")
             await asyncio.sleep(30)
+
+    # ---------- Purchases ----------
+    async def buy_stars(self, chat_id: int, user_id: int, plan_id: str) -> None:
+        plan_id = plan_id if plan_id in SUBSCRIPTION_PLANS else DEFAULT_PLAN_ID
+        plan = SUBSCRIPTION_PLANS[plan_id]
+        sent = await self.send_stars_invoice(chat_id, user_id, plan_id)
+        if not sent:
+            await self.send_message(
+                chat_id,
+                "⚠️ Не удалось выставить счёт в Telegram Stars. Попробуйте позже.",
+                self.plan_keyboard(plan_id),
+            )
+            return
+        await self.send_message(
+            chat_id,
+            "⭐ **Счёт отправлен**\n\n"
+            f"Тариф: **{plan['title']}**\n"
+            f"Сумма: **{plan['stars']} ⭐**\n\n"
+            "Нажмите «Оплатить» в сообщении со счётом выше.",
+            self.plan_keyboard(plan_id),
+        )
+
+    async def buy_yookassa(self, chat_id: int, user_id: int, plan_id: str) -> None:
+        plan_id = plan_id if plan_id in SUBSCRIPTION_PLANS else DEFAULT_PLAN_ID
+        plan = SUBSCRIPTION_PLANS[plan_id]
+        payment_id, url = await self.create_yookassa_payment(user_id, chat_id, plan_id)
+        if not url:
+            await self.send_message(
+                chat_id,
+                "⚠️ Не удалось создать платёж. Проверьте настройки ЮKassa "
+                "(YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY).",
+                self.plan_keyboard(plan_id),
+            )
+            return
+        await self.send_message(
+            chat_id,
+            "💳 **Оплата картой или СБП**\n\n"
+            f"Тариф: **{plan['title']}**\n"
+            f"Сумма: **{plan['rub']} ₽**\n"
+            f"Срок: **{plan_days(plan)} дней**\n\n"
+            "Нажмите кнопку ниже, чтобы перейти на защищённую страницу оплаты ЮKassa.",
+            {
+                "inline_keyboard": [
+                    [{"text": "💳 Перейти к оплате", "url": url}],
+                    [{"text": "🔄 Я оплатил(а)", "callback_data": "pay:check"}],
+                    [{"text": "◀️ К тарифам", "callback_data": "menu:pay"}],
+                ]
+            },
+        )
+
+    # ---------- Generic tests (BAI, BHS, GAD-7, PTGI, DASS-21) ----------
+    @staticmethod
+    def _ensure_session(sessions: Dict[Any, Any], user_id: int, username: str = "Friend") -> Dict[str, Any]:
+        if user_id not in sessions:
+            sessions[user_id] = {"messages": [], "username": username, "test_state": None}
+        return sessions[user_id]
+
+    @staticmethod
+    def _test_spec(tid: str) -> Optional[Dict[str, Any]]:
+        if tid == "bai":
+            return {
+                "qs": _BAI_QUESTIONS,
+                "levels": [
+                    (0, 7, "низкая тревога"),
+                    (8, 15, "лёгкая тревога"),
+                    (16, 25, "умеренная тревога"),
+                    (26, 63, "высокая тревога"),
+                ],
+            }
+        if tid == "bhs":
+            return {
+                "qs": _BHS_QUESTIONS,
+                "levels": [
+                    (0, 3, "минимальная безнадёжность"),
+                    (4, 8, "лёгкая безнадёжность"),
+                    (9, 14, "умеренная безнадёжность"),
+                    (15, 20, "тяжёлая безнадёжность"),
+                ],
+            }
+        if tid == "gad7":
+            return {
+                "qs": _GAD7_QUESTIONS,
+                "levels": [
+                    (0, 4, "минимальная тревога"),
+                    (5, 9, "лёгкая тревога"),
+                    (10, 14, "умеренная тревога"),
+                    (15, 21, "высокая тревога"),
+                ],
+            }
+        if tid == "ptgi":
+            return {
+                "qs": _PTGI_QUESTIONS,
+                "levels": [
+                    (0, 20, "низкий посттравматический рост"),
+                    (21, 40, "умеренный посттравматический рост"),
+                    (41, 63, "заметный посттравматический рост"),
+                    (64, 105, "высокий посттравматический рост"),
+                ],
+            }
+        if tid == "dass21":
+            return {"qs": _DASS21_QUESTIONS, "levels": None}
+        return None
+
+    def save_test_result(self, user_id: int, tid: str, score: Any, details: str = "") -> None:
+        results = self.test_results.get("results")
+        if not isinstance(results, list):
+            results = []
+            self.test_results["results"] = results
+        results.append(
+            {
+                "user_id": user_id,
+                "test": tid,
+                "score": score,
+                "details": details,
+                "date": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+        self._save_json(self.test_results_file, self.test_results)
+
+    def _test_question_view(self, sess: Dict[str, Any]) -> Optional[tuple]:
+        qidx = sess["q_index"]
+        qs = sess["qs"]
+        tid = sess["tid"]
+        if qidx >= len(qs):
+            return None
+
+        if tid == "bhs":
+            text_q, _ = qs[qidx]
+            opts = _BHS_OPTS
+        elif tid == "dass21":
+            text_q, _ = qs[qidx]
+            opts = _DASS21_OPTS
+        else:
+            text_q, opts = qs[qidx]
+
+        title = TESTS_MENU[tid]["name"]
+        text = (
+            f"{title}\n\n"
+            f"**Вопрос {qidx + 1} из {len(qs)}**\n"
+            f"{text_q}\n\n"
+            "Выберите наиболее подходящий вариант:"
+        )
+        buttons = [
+            [{"text": opt, "callback_data": f"t:ans:{qidx}:{i}"}]
+            for i, opt in enumerate(opts)
+        ]
+        buttons.append([{"text": "✖️ Прервать тест", "callback_data": "t:cancel"}])
+        return text, {"inline_keyboard": buttons}
+
+    async def start_generic_test(
+        self, chat_id: int, message_id: Optional[int], user_id: int, tid: str
+    ) -> None:
+        if tid == "luscher":
+            await self.start_luscher(chat_id, message_id, user_id)
+            return
+
+        spec = self._test_spec(tid)
+        if not spec:
+            await self.send_message(
+                chat_id, "🤔 Тест не найден.", self.tests_menu_keyboard()
+            )
+            return
+
+        session = self._ensure_session(self.user_sessions, user_id)
+        session["selftest"] = {
+            "tid": tid,
+            "q_index": 0,
+            "answers": [],
+            "qs": spec["qs"],
+            "levels": spec["levels"],
+        }
+        view = self._test_question_view(session["selftest"])
+        if not view:
+            session["selftest"] = None
+            return
+        await self.edit_or_send(chat_id, message_id, view[0], view[1])
+
+    async def process_test_answer(
+        self, chat_id: int, message_id: Optional[int], user_id: int, data: str
+    ) -> None:
+        parts = data.split(":")
+        try:
+            qidx = int(parts[2])
+            value = int(parts[3])
+        except (IndexError, ValueError):
+            return
+
+        session = self.user_sessions.get(user_id) or {}
+        sess = session.get("selftest")
+        if not sess:
+            await self.edit_or_send(
+                chat_id,
+                message_id,
+                "⚠️ Тест не найден или уже завершён. Начните заново.",
+                self.tests_menu_keyboard(),
+            )
+            return
+        if qidx != sess["q_index"]:
+            # Stale button press (e.g. double tap) — just re-render the current question
+            view = self._test_question_view(sess)
+            if view:
+                await self.edit_or_send(chat_id, message_id, view[0], view[1])
+            return
+
+        if sess["tid"] == "bhs":
+            _, is_rev = sess["qs"][qidx]
+            value = 1 - value if is_rev else value
+            max_value = len(_BHS_OPTS) - 1
+        elif sess["tid"] == "dass21":
+            max_value = len(_DASS21_OPTS) - 1
+        else:
+            max_value = len(sess["qs"][qidx][1]) - 1
+        if not 0 <= value <= max_value:
+            view = self._test_question_view(sess)
+            if view:
+                await self.edit_or_send(chat_id, message_id, view[0], view[1])
+            return
+
+        sess["answers"].append(value)
+        sess["q_index"] += 1
+
+        view = self._test_question_view(sess)
+        if view:
+            await self.edit_or_send(chat_id, message_id, view[0], view[1])
+            return
+        await self.finish_generic_test(chat_id, message_id, user_id, sess)
+
+    async def finish_generic_test(
+        self, chat_id: int, message_id: Optional[int], user_id: int, sess: Dict[str, Any]
+    ) -> None:
+        tid = sess["tid"]
+        session = self.user_sessions.get(user_id)
+        if session:
+            session["selftest"] = None
+
+        score, sub = compute_score(tid, sess["answers"])
+        title = TESTS_MENU[tid]["name"]
+
+        if tid == "dass21" and sub:
+            d, a, s = sub["D"], sub["A"], sub["S"]
+            dl = das_level(d, _DASS_NORMS["D"])
+            al = das_level(a, _DASS_NORMS["A"])
+            sl = das_level(s, _DASS_NORMS["S"])
+            self.save_test_result(
+                user_id, tid, d + a + s, f"D:{d}({dl}), A:{a}({al}), S:{s}({sl})"
+            )
+            text = (
+                f"📊 **DASS-21 завершён!**\n\n"
+                f"**Депрессия (D):** {d} баллов — *{dl}*\n"
+                "  Норма 0-9 · лёгкая 10-13 · умеренная 14-20 · тяжёлая 21-27 · очень тяжёлая 28+\n\n"
+                f"**Тревога (A):** {a} баллов — *{al}*\n"
+                "  Норма 0-7 · лёгкая 8-9 · умеренная 10-14 · тяжёлая 15-19 · очень тяжёлая 20+\n\n"
+                f"**Стресс (S):** {s} баллов — *{sl}*\n"
+                "  Норма 0-14 · лёгкая 15-18 · умеренная 19-25 · тяжёлая 26-33 · очень тяжёлая 34+\n\n"
+                "⚠️ Это скрининг, а не диагноз. Результат выше нормы — повод "
+                "обратиться к специалисту."
+            )
+        else:
+            level = test_level(score, sess.get("levels") or [])
+            self.save_test_result(user_id, tid, score, level)
+            if tid == "bhs":
+                max_score = len(sess["qs"]) * (len(_BHS_OPTS) - 1)
+            else:
+                max_score = sum(len(q[1]) - 1 for q in sess["qs"] if not isinstance(q[1], bool))
+            text = (
+                f"📋 **{title} завершён!**\n\n"
+                f"Ваш результат: **{score}**"
+                + (f" из {max_score}" if max_score else "")
+                + f" — *{level}*.\n\n"
+                "⚠️ Это не диагноз. Тест показывает текущее состояние. "
+                "При выраженных симптомах обратитесь к специалисту."
+            )
+
+        text += "\n\n💙 Берегите себя."
+        await self.edit_or_send(
+            chat_id,
+            message_id,
+            text,
+            {
+                "inline_keyboard": [
+                    [{"text": "🧪 Другие тесты", "callback_data": "menu:tests"}],
+                    [{"text": "◀️ В главное меню", "callback_data": "menu:main"}],
+                ]
+            },
+        )
+
+    def cancel_generic_test(self, user_id: int) -> None:
+        session = self.user_sessions.get(user_id)
+        if session:
+            session["selftest"] = None
+
+    # ---------- Lüscher test ----------
+    async def start_luscher(
+        self, chat_id: int, message_id: Optional[int], user_id: int
+    ) -> None:
+        session = self._ensure_session(self.user_sessions, user_id)
+        session["selftest"] = {
+            "tid": "luscher",
+            "round": 1,
+            "step": 0,
+            "picked": [],
+            "order1": [],
+            "order2": [],
+            "shuffle": list(range(len(LUSCHER_COLORS))),
+        }
+        await self.show_luscher_colors(chat_id, message_id, user_id)
+
+    def _luscher_view(self, sess: Dict[str, Any]) -> tuple:
+        round_no = sess["round"]
+        order = sess.get("shuffle", list(range(len(LUSCHER_COLORS)))) if round_no == 2 else list(range(len(LUSCHER_COLORS)))
+        remaining = [i for i in order if i not in sess["picked"]]
+        step = sess["step"]
+
+        picked_line = ""
+        if sess["picked"]:
+            picked_line = "Уже выбрано: " + ", ".join(
+                f"{LUSCHER_COLORS[i][0]} ({pos + 1})"
+                for pos, i in enumerate(sess["picked"])
+            ) + "\n\n"
+
+        prefix = "🎨 **Тест Люшера — 2-й раунд**\n\n" if round_no == 2 else "🎨 **Тест Люшера**\n\n"
+        text = (
+            prefix
+            + "Выберите **самый приятный** цвет из оставшихся.\n"
+            "Доверьтесь первому впечатлению, не анализируйте.\n\n"
+            + f"Осталось выбрать: **{len(remaining)}** из {len(LUSCHER_COLORS)}\n"
+            + picked_line
+            + f"Шаг {step + 1} из {len(LUSCHER_COLORS)}:"
+        )
+        buttons = [
+            [
+                {
+                    "text": f"{LUSCHER_COLORS[i][0]} {LUSCHER_COLORS[i][1]}",
+                    "callback_data": f"lusch:pick:{i}",
+                }
+            ]
+            for i in remaining
+        ]
+        buttons.append([{"text": "✖️ Прервать тест", "callback_data": "t:cancel"}])
+        return text, {"inline_keyboard": buttons}
+
+    async def show_luscher_colors(
+        self, chat_id: int, message_id: Optional[int], user_id: int
+    ) -> None:
+        session = self.user_sessions.get(user_id) or {}
+        sess = session.get("selftest")
+        if not sess or sess.get("tid") != "luscher":
+            return
+
+        if sess["step"] >= len(LUSCHER_COLORS):
+            if sess["round"] == 1:
+                sess["order1"] = sess["picked"][:]
+                sess["round"] = 2
+                sess["step"] = 0
+                sess["picked"] = []
+                shuffled = list(range(len(LUSCHER_COLORS)))
+                random.shuffle(shuffled)
+                sess["shuffle"] = shuffled
+            else:
+                sess["order2"] = sess["picked"][:]
+                await self.finish_luscher(chat_id, message_id, user_id, sess)
+                return
+
+        text, keyboard = self._luscher_view(sess)
+        await self.edit_or_send(chat_id, message_id, text, keyboard)
+
+    async def process_luscher_pick(
+        self, chat_id: int, message_id: Optional[int], user_id: int, data: str
+    ) -> None:
+        try:
+            color = int(data.split(":")[-1])
+        except ValueError:
+            return
+        if not 0 <= color < len(LUSCHER_COLORS):
+            return
+
+        session = self.user_sessions.get(user_id) or {}
+        sess = session.get("selftest")
+        if not sess or sess.get("tid") != "luscher":
+            await self.edit_or_send(
+                chat_id,
+                message_id,
+                "⚠️ Тест не найден или уже завершён. Начните заново.",
+                self.tests_menu_keyboard(),
+            )
+            return
+        if color in sess["picked"]:
+            text, keyboard = self._luscher_view(sess)
+            await self.edit_or_send(chat_id, message_id, text, keyboard)
+            return
+
+        sess["picked"].append(color)
+        sess["step"] += 1
+        await self.show_luscher_colors(chat_id, message_id, user_id)
+
+    async def finish_luscher(
+        self, chat_id: int, message_id: Optional[int], user_id: int, sess: Dict[str, Any]
+    ) -> None:
+        session = self.user_sessions.get(user_id)
+        if session:
+            session["selftest"] = None
+
+        order1 = sess.get("order1") or []
+        order2 = sess.get("order2") or sess.get("picked") or []
+        if not order1 or not order2:
+            await self.edit_or_send(
+                chat_id,
+                message_id,
+                "⚠️ Не удалось получить результаты теста. Попробуйте ещё раз.",
+                self.tests_menu_keyboard(),
+            )
+            return
+
+        pos1 = {c: i for i, c in enumerate(order1)}
+        pos2 = {c: i for i, c in enumerate(order2)}
+
+        text = "🎨 **Тест Люшера завершён!**\n\n**1-й раунд:**\n"
+        for i, c in enumerate(order1):
+            text += f"  {i + 1}. {LUSCHER_COLORS[c][0]} {LUSCHER_COLORS[c][1]}\n"
+        text += "\n**2-й раунд:**\n"
+        for i, c in enumerate(order2):
+            text += f"  {i + 1}. {LUSCHER_COLORS[c][0]} {LUSCHER_COLORS[c][1]}\n"
+
+        text += "\n**Интерпретация:**\n"
+        stable = [c for c in range(len(LUSCHER_COLORS)) if abs(pos1.get(c, 8) - pos2.get(c, 8)) <= 1]
+        unstable = [c for c in range(len(LUSCHER_COLORS)) if abs(pos1.get(c, 8) - pos2.get(c, 8)) >= 3]
+        prim_first = sum(1 for c in range(4) if pos1.get(c, 8) < 4 and pos2.get(c, 8) < 4)
+
+        if prim_first >= 3:
+            text += (
+                "✅ Основные цвета (красный, жёлтый, зелёный, синий) в начале в обоих "
+                "раундах — эмоциональное равновесие.\n"
+            )
+        elif prim_first >= 1:
+            text += "⚠️ Часть основных цветов в начале — есть ресурс, но нестабильность.\n"
+        else:
+            text += (
+                "🔴 Основные цвета в конце в обоих раундах — возможен стресс "
+                "или подавленность.\n"
+            )
+
+        if len(stable) >= 5:
+            text += "📌 Много стабильных выборов — устойчивые ценности и потребности.\n"
+        elif len(stable) >= 3:
+            text += "📌 Умеренная стабильность — часть потребностей осознана.\n"
+        else:
+            text += "📌 Мало стабильных выборов — возможна внутренняя растерянность.\n"
+
+        if len(unstable) >= 3:
+            text += (
+                "🔀 Значительные колебания между раундами — внутренний конфликт, "
+                "неопределённость.\n"
+            )
+
+        stable_notes = {
+            3: "🔵 Синий стабилен — потребность в покое и гармонии.\n",
+            0: "🔴 Красный стабилен — уверенность, активность.\n",
+            2: "🟢 Зелёный стабилен — потребность в самоутверждении.\n",
+            1: "🟡 Жёлтый стабилен — потребность в радости и развитии.\n",
+        }
+        for c in stable:
+            if c in stable_notes:
+                text += stable_notes[c]
+
+        unstable_notes = {
+            7: "⬛ Чёрный нестабилен — борьба с отрицанием или страхом.\n",
+            4: "🟣 Фиолетовый нестабилен — колебания между чувствительностью "
+               "и рациональностью.\n",
+            6: "⬜ Серый нестабилен — желание отгородиться против потребности в контакте.\n",
+        }
+        for c in unstable:
+            if c in unstable_notes:
+                text += unstable_notes[c]
+
+        text += "\n*⚠️ Упрощённая трактовка. Полный тест Люшера проводится специалистом.*"
+
+        summary = []
+        if prim_first >= 3:
+            summary.append("эмоциональное равновесие")
+        elif prim_first >= 1:
+            summary.append("частичный ресурс, нестабильность")
+        else:
+            summary.append("возможный стресс")
+        if len(stable) >= 5:
+            summary.append("устойчивые ценности")
+        elif len(stable) < 3:
+            summary.append("внутренняя растерянность")
+        if len(unstable) >= 3:
+            summary.append("внутренний конфликт")
+        first_need = {
+            0: "потребность в действии",
+            1: "потребность в радости",
+            2: "потребность в стабильности",
+            3: "потребность в покое",
+        }
+        if order1 and order1[0] in first_need:
+            summary.append(first_need[order1[0]])
+
+        self.save_test_result(user_id, "luscher", len(stable), ", ".join(summary))
+
+        await self.edit_or_send(
+            chat_id,
+            message_id,
+            text,
+            {
+                "inline_keyboard": [
+                    [{"text": "🧪 Другие тесты", "callback_data": "menu:tests"}],
+                    [{"text": "◀️ В главное меню", "callback_data": "menu:main"}],
+                ]
+            },
+        )
 
     # ---------- Inline callbacks ----------
     async def process_callback(self, callback: Dict[str, Any]) -> None:
@@ -1433,38 +2122,39 @@ class CompletePsychologyBot:
                 )
             elif data == "test:beck":
                 await self.start_beck_test(chat_id, user_id, username)
-            elif data == "pay:stars":
-                sent = await self.send_stars_invoice(chat_id, user_id)
-                if not sent:
-                    await self.send_message(
-                        chat_id,
-                        "⚠️ Не удалось выставить счёт в Stars. Попробуйте позже.",
-                        self.payments_menu_keyboard(user_id),
-                    )
-            elif data == "pay:yookassa":
-                payment_id, url = await self.create_yookassa_payment(user_id, chat_id)
-                if not url:
-                    await self.send_message(
-                        chat_id,
-                        "⚠️ Не удалось создать платёж. Проверьте настройки ЮKassa "
-                        "(YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY).",
-                        self.payments_menu_keyboard(user_id),
-                    )
-                    return
+            elif data.startswith("t:start:"):
+                plan_tid = data.split(":", 2)[2]
+                await self.start_generic_test(chat_id, message_id, user_id, plan_tid)
+            elif data.startswith("t:ans:"):
+                await self.process_test_answer(chat_id, message_id, user_id, data)
+            elif data.startswith("lusch:pick:"):
+                await self.process_luscher_pick(chat_id, message_id, user_id, data)
+            elif data.startswith("plan:"):
+                plan_id = data.split(":", 1)[1]
+                if plan_id not in SUBSCRIPTION_PLANS:
+                    plan_id = DEFAULT_PLAN_ID
+                await self.edit_or_send(
+                    chat_id, message_id, self.plan_text(plan_id), self.plan_keyboard(plan_id)
+                )
+            elif data.startswith("buy:stars:"):
+                await self.buy_stars(chat_id, user_id, data.split(":", 2)[2])
+            elif data.startswith("buy:yoo_unavailable:"):
+                plan_id = data.split(":", 2)[2]
                 await self.send_message(
                     chat_id,
-                    "💳 **Оплата картой или СБП**\n\n"
-                    f"Сумма: **{self.premium_price_rub} ₽**\n"
-                    f"Срок: **{self.premium_days} дней**\n\n"
-                    "Нажмите кнопку ниже, чтобы перейти на защищённую страницу оплаты ЮKassa.",
-                    {
-                        "inline_keyboard": [
-                            [{"text": "💳 Перейти к оплате", "url": url}],
-                            [{"text": "🔄 Я оплатил(а)", "callback_data": "pay:check"}],
-                            [{"text": "◀️ Назад", "callback_data": "menu:pay"}],
-                        ]
-                    },
+                    "⚠️ Оплата картой пока не настроена администратором.\n"
+                    f"Тариф «{SUBSCRIPTION_PLANS.get(plan_id, SUBSCRIPTION_PLANS[DEFAULT_PLAN_ID])['title']}» "
+                    "можно оплатить Telegram Stars.",
+                    self.plan_keyboard(plan_id),
                 )
+            elif data.startswith("buy:yoo:"):
+                await self.buy_yookassa(chat_id, user_id, data.split(":", 2)[2])
+            elif data == "pay:stars":
+                # Legacy button from v1.2.0
+                await self.buy_stars(chat_id, user_id, DEFAULT_PLAN_ID)
+            elif data == "pay:yookassa":
+                # Legacy button from v1.2.0
+                await self.buy_yookassa(chat_id, user_id, DEFAULT_PLAN_ID)
             elif data == "pay:yookassa_unavailable":
                 await self.send_message(
                     chat_id,
@@ -1495,6 +2185,14 @@ class CompletePsychologyBot:
                         "подождите минуту и нажмите «Проверить оплату» ещё раз.",
                         self.payments_menu_keyboard(user_id),
                     )
+            elif data == "t:cancel":
+                self.cancel_generic_test(user_id)
+                await self.edit_or_send(
+                    chat_id,
+                    message_id,
+                    self.tests_menu_text(),
+                    self.tests_menu_keyboard(),
+                )
             else:
                 logger.warning(f"Unknown callback data: {data}")
         except Exception as e:
@@ -1541,7 +2239,7 @@ class CompletePsychologyBot:
 
 **Возможности:**
 • 💬 Диалог с ИИ-психологом (гештальт-терапия + КПТ)
-• 🧪 Тесты: шкала депрессии Бека (21 вопрос)
+• 🧪 Тесты: шкала Бека (BDI), BAI, BHS, GAD-7, PTGI, DASS-21, тест Люшера
 • 🧘 Упражнения с подробными инструкциями
 • 📖 Статьи и материалы по психологии
 • 🆘 Автоматическое распознавание кризисных ситуаций
@@ -1552,6 +2250,7 @@ class CompletePsychologyBot:
 /tests — тесты
 /pay — оплата и подписка
 /clear — очистить историю диалога
+/version — версия и настройки
 /help — эта справка
 
 **Экстренные контакты:**
@@ -1564,6 +2263,7 @@ class CompletePsychologyBot:
                 if user_id in self.user_sessions:
                     self.user_sessions[user_id]["messages"] = []
                     self.user_sessions[user_id]["test_state"] = None
+                    self.user_sessions[user_id]["selftest"] = None
                 await self.send_message(
                     chat_id,
                     "✅ История очищена. Начнем с чистого листа!",
@@ -1591,13 +2291,19 @@ class CompletePsychologyBot:
                     if (self.yookassa_shop_id and self.yookassa_secret_key)
                     else "⚠️ не настроена"
                 )
+                plans_line = " · ".join(
+                    f"{SUBSCRIPTION_PLANS[p]['title']}: {SUBSCRIPTION_PLANS[p]['rub']} ₽ / "
+                    f"{SUBSCRIPTION_PLANS[p]['stars']} ⭐"
+                    for p in PLAN_ORDER
+                )
                 await self.send_message(
                     chat_id,
                     f"🤖 **Psybot v{BOT_VERSION}**\n\n"
                     f"• Telegram: ✅\n"
                     f"• OpenRouter: {'✅' if self.openrouter_key else '❌'}\n"
                     f"• ЮKassa: {yookassa_state}\n"
-                    f"• Telegram Stars: {self.premium_price_stars} ⭐\n"
+                    f"• Тарифы: {plans_line}\n"
+                    f"• Тестов: {len(TESTS_MENU) + 1}\n"
                     f"• Бесплатных сообщений в день: {self.free_messages_per_day}\n\n"
                     "Если вы видите эту строку — работает новая версия кода.",
                     self.main_menu_keyboard(),
@@ -1629,10 +2335,49 @@ class CompletePsychologyBot:
                 )
                 return
 
+            # Generic (inline-button) tests are answered with buttons, not text
+            session = self.user_sessions.get(user_id) or {}
+            if session.get("selftest"):
+                await self.send_message(
+                    chat_id,
+                    "🧪 Тест уже идёт — отвечайте кнопками под вопросом.\n"
+                    "Чтобы прервать, нажмите «✖️ Прервать тест».",
+                    {
+                        "inline_keyboard": [
+                            [{"text": "✖️ Прервать тест", "callback_data": "t:cancel"}],
+                            [{"text": "◀️ В главное меню", "callback_data": "menu:main"}],
+                        ]
+                    },
+                )
+                return
+
             # Check if the user is in the middle of Beck's test
             if user_id in self.user_sessions and self.user_sessions[user_id].get("test_state"):
                 await self.process_beck_answer(chat_id, user_id, text, username)
                 return
+
+            # Text shortcuts for individual tests
+            test_shortcuts = {
+                "тревога бека": "bai",
+                "bai": "bai",
+                "безнадёжность": "bhs",
+                "безнадежность": "bhs",
+                "bhs": "bhs",
+                "gad-7": "gad7",
+                "gad7": "gad7",
+                "ptgi": "ptgi",
+                "посттравматический рост": "ptgi",
+                "dass-21": "dass21",
+                "dass21": "dass21",
+                "dass": "dass21",
+                "люшер": "luscher",
+                "люшера": "luscher",
+                "luscher": "luscher",
+            }
+            for keyword, tid in test_shortcuts.items():
+                if keyword in text.lower():
+                    await self.start_generic_test(chat_id, None, user_id, tid)
+                    return
 
             # Check for Beck's test request
             beck_keywords = ["тест на депрессию", "тест бека", "пройти тест", "beck"]
@@ -1840,7 +2585,7 @@ class CompletePsychologyBot:
             f"Starting Psybot v{BOT_VERSION} | "
             f"openrouter={'on' if self.openrouter_key else 'off'} | "
             f"yookassa={'on' if (self.yookassa_shop_id and self.yookassa_secret_key) else 'off'} | "
-            f"stars={self.premium_price_stars}"
+            f"plans={','.join(PLAN_ORDER)}"
         )
         await self.set_my_commands()
         self.yookassa_task = asyncio.create_task(self.poll_yookassa())

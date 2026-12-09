@@ -33,6 +33,18 @@ def read_version() -> str:
         return "unknown"
 
 
+def read_plans():
+    """Load SUBSCRIPTION_PLANS from the bot module, with a safe fallback."""
+    try:
+        if SCRIPT_DIR not in sys.path:
+            sys.path.insert(0, SCRIPT_DIR)
+        import psychology_bot_complete as bot
+
+        return bot.SUBSCRIPTION_PLANS, bot.PLAN_ORDER
+    except Exception:
+        return {}, []
+
+
 def api(token: str, method: str, params=None):
     url = f"https://api.telegram.org/bot{token}/{method}"
     if params:
@@ -49,12 +61,33 @@ def api(token: str, method: str, params=None):
         return None, {"description": f"network error: {e}"}
 
 
+def print_payment_settings() -> None:
+    print("\nНастройки оплаты:")
+    plans, order = read_plans()
+    if plans:
+        for pid in order:
+            plan = plans[pid]
+            print(
+                f"  {plan['title']:<12} {plan['rub']:>5} RUB  /  "
+                f"{plan['stars']:>5} stars (валюта XTR)"
+            )
+    else:
+        print("  Тарифы: 490/1290/2190/3490 RUB (см. SUBSCRIPTION_PLANS)")
+    print(
+        "  ЮKassa:",
+        "настроена"
+        if (os.getenv("YOOKASSA_SHOP_ID") and os.getenv("YOOKASSA_SECRET_KEY"))
+        else "НЕ настроена (YOOKASSA_SHOP_ID / YOOKASSA_SECRET_KEY пустые)",
+    )
+
+
 def main() -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
     print(f"Версия кода: {read_version()}")
 
     if not token:
         print("ОШИБКА: не задан TELEGRAM_BOT_TOKEN (или TELEGRAM_TOKEN) в .env")
+        print_payment_settings()
         return 1
 
     print(f"Токен: {token[:6]}...{token[-3:]} (len={len(token)})")
@@ -63,6 +96,7 @@ def main() -> int:
     if status != 200 or not me.get("ok"):
         print(f"ОШИБКА getMe ({status}): {me.get('description')}")
         print("Токен неверный/отозван либо нет доступа к api.telegram.org.")
+        print_payment_settings()
         return 1
     bot = me["result"]
     print(f"Бот: @{bot.get('username')} (id={bot.get('id')})")
@@ -102,19 +136,6 @@ def main() -> int:
             print(f"  Последнее обновление: {', '.join(kinds)}")
     else:
         print(f"  Ошибка ({status}): {upd.get('description')}")
-
-    print("\nНастройки оплаты:")
-    print(
-        "  Telegram Stars:",
-        os.getenv("PREMIUM_PRICE_STARS", "150"),
-        "⭐ (валюта XTR)",
-    )
-    print(
-        "  ЮKassa:",
-        "настроена"
-        if (os.getenv("YOOKASSA_SHOP_ID") and os.getenv("YOOKASSA_SECRET_KEY"))
-        else "НЕ настроена (YOOKASSA_SHOP_ID / YOOKASSA_SECRET_KEY пустые)",
-    )
 
     print("\nГотово.")
     return 0
