@@ -37,6 +37,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+BOT_VERSION = "1.2.0"
+
 
 class KeepAliveServer:
     """Self-monitoring keep-alive server"""
@@ -779,7 +781,8 @@ class CompletePsychologyBot:
     
     def get_crisis_response(self, username: str) -> str:
         """Get crisis intervention response"""
-        return f"""🆘 {username}, я понимаю, что сейчас вам очень тяжело. Ваша жизнь ценна, и ваши чувства важны.
+        safe_name = self.md_escape(username)
+        return f"""🆘 {safe_name}, я понимаю, что сейчас вам очень тяжело. Ваша жизнь ценна, и ваши чувства важны.
 
 **НЕМЕДЛЕННО обратитесь за профессиональной помощью:**
 
@@ -812,10 +815,22 @@ class CompletePsychologyBot:
                 data["reply_markup"] = reply_markup
 
             async with session.post(f"{self.telegram_url}/sendMessage", json=data) as response:
-                if response.status != 200:
-                    body = await response.text()
-                    logger.warning(f"sendMessage failed ({response.status}): {body[:300]}")
-                return response.status == 200
+                if response.status == 200:
+                    return True
+
+                body = await response.text()
+                logger.warning(f"sendMessage failed ({response.status}): {body[:300]}")
+
+                # Most common cause: user name/text broke Markdown parsing.
+                # Retry once as plain text so the user still sees the menu.
+                if response.status == 400 and "parse" in body.lower() and data.get("parse_mode"):
+                    data.pop("parse_mode", None)
+                    async with session.post(f"{self.telegram_url}/sendMessage", json=data) as retry:
+                        if retry.status != 200:
+                            retry_body = await retry.text()
+                            logger.warning(f"sendMessage retry failed ({retry.status}): {retry_body[:300]}")
+                        return retry.status == 200
+                return False
         except Exception as e:
             logger.error(f"Error sending message: {e}")
             return False
@@ -880,6 +895,35 @@ class CompletePsychologyBot:
                 pass
         except Exception as e:
             logger.warning(f"Error answering pre-checkout query: {e}")
+
+    # ---------- Helpers ----------
+    @staticmethod
+    def md_escape(text: str) -> str:
+        """Escape legacy-Markdown special characters (for names and user text)"""
+        return re.sub(r"([_*\[\]()~`>#+\-=|{}.!])", r"\\\1", text or "")
+
+    async def set_my_commands(self) -> None:
+        """Register the command list shown in Telegram's menu button"""
+        commands = [
+            {"command": "menu", "description": "Главное меню"},
+            {"command": "tests", "description": "Тесты (шкала Бека)"},
+            {"command": "pay", "description": "Оплата и подписка"},
+            {"command": "help", "description": "Справка"},
+            {"command": "clear", "description": "Очистить историю"},
+            {"command": "version", "description": "Версия и диагностика"},
+        ]
+        try:
+            session = await self.get_session()
+            async with session.post(
+                f"{self.telegram_url}/setMyCommands", json={"commands": commands}
+            ) as response:
+                if response.status == 200:
+                    logger.info("Bot commands registered via setMyCommands")
+                else:
+                    body = await response.text()
+                    logger.warning(f"setMyCommands failed ({response.status}): {body[:300]}")
+        except Exception as e:
+            logger.warning(f"Could not register bot commands: {e}")
 
     # ---------- Persistent storage ----------
     @staticmethod
@@ -1017,8 +1061,9 @@ class CompletePsychologyBot:
         return {"inline_keyboard": rows}
 
     def main_menu_text(self, username: str, user_id: int) -> str:
+        safe_name = self.md_escape(username)
         return (
-            f"👋 **Привет, {username}!**\n\n"
+            f"👋 **Привет, {safe_name}!**\n\n"
             "Я — бот психологической поддержки на основе гештальт-терапии и КПТ.\n\n"
             "Выберите раздел:\n"
             "🧪 **Тесты** — тест Бека и другие инструменты самооценки\n"
@@ -1476,8 +1521,12 @@ class CompletePsychologyBot:
                 await self.send_message(chat_id, crisis_response)
                 return
 
-            # Commands are handled first, so /start and /clear work even during a test
-            command = text.split()[0].lower() if text.startswith("/") else ""
+            # Commands are handled first, so /start and /clear work even during a test.
+            # Telegram may append @botusername in groups: "/menu@my_bot" -> "/menu".
+            command = ""
+            if text.lstrip().startswith("/"):
+                command = text.lstrip().split()[0].lower().split("@", 1)[0]
+                logger.info(f"Command: {command} user={user_id}")
 
             if command in ("/start", "/menu"):
                 await self.send_message(
@@ -1533,6 +1582,35 @@ class CompletePsychologyBot:
                     chat_id,
                     self.payments_menu_text(user_id),
                     self.payments_menu_keyboard(user_id),
+                )
+                return
+
+            if command in ("/version", "/ping"):
+                yookassa_state = (
+                    "✅ подключена"
+                    if (self.yookassa_shop_id and self.yookassa_secret_key)
+                    else "⚠️ не настроена"
+                )
+                await self.send_message(
+                    chat_id,
+                    f"🤖 **Psybot v{BOT_VERSION}**\n\n"
+                    f"• Telegram: ✅\n"
+                    f"• OpenRouter: {'✅' if self.openrouter_key else '❌'}\n"
+                    f"• ЮKassa: {yookassa_state}\n"
+                    f"• Telegram Stars: {self.premium_price_stars} ⭐\n"
+                    f"• Бесплатных сообщений в день: {self.free_messages_per_day}\n\n"
+                    "Если вы видите эту строку — работает новая версия кода.",
+                    self.main_menu_keyboard(),
+                )
+                return
+
+            # Unknown command: show the menu instead of staying silent
+            if command:
+                await self.send_message(
+                    chat_id,
+                    "🤔 Неизвестная команда.\n\n"
+                    "Доступно: /menu, /tests, /pay, /help, /clear, /version",
+                    self.main_menu_keyboard(),
                 )
                 return
 
@@ -1618,9 +1696,10 @@ class CompletePsychologyBot:
             
             self.user_sessions[user_id]["test_state"] = self.becks_test.start_test()
             
+            safe_name = self.md_escape(username)
             intro_text = f"""🧪 **Тест Бека на депрессию**
 
-{username}, вы собираетесь пройти стандартизированный тест для оценки симптомов депрессии.
+{safe_name}, вы собираетесь пройти стандартизированный тест для оценки симптомов депрессии.
 
 **Важная информация:**
 • Тест содержит 21 вопрос
@@ -1702,7 +1781,7 @@ class CompletePsychologyBot:
             
             result_text = f"""🧪 **Тест Бека завершен!**
 
-👤 **Результат для {username}:**
+👤 **Результат для {self.md_escape(username)}:**
 📊 **Общий балл: {score} из 63 возможных**
 📋 **Интерпретация:** {interpretation['level']}
 
@@ -1757,7 +1836,13 @@ class CompletePsychologyBot:
     
     async def run(self):
         """Main bot loop"""
-        logger.info("Starting Complete Psychology Bot...")
+        logger.info(
+            f"Starting Psybot v{BOT_VERSION} | "
+            f"openrouter={'on' if self.openrouter_key else 'off'} | "
+            f"yookassa={'on' if (self.yookassa_shop_id and self.yookassa_secret_key) else 'off'} | "
+            f"stars={self.premium_price_stars}"
+        )
+        await self.set_my_commands()
         self.yookassa_task = asyncio.create_task(self.poll_yookassa())
 
         try:

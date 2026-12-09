@@ -77,6 +77,7 @@ python psychology_bot_complete.py
 - `/pay` — меню оплаты и статус подписки
 - `/help` — справка
 - `/clear` — очистить историю диалога
+- `/version` — версия кода и состояние настроек (проверка, что запущена новая версия)
 
 Кнопки главного меню: **Тесты**, **Оплата**, **Поговорить**, **Упражнения**,
 **Статьи**, **О боте**.
@@ -122,6 +123,7 @@ python psychology_bot_complete.py
 psybot/
 ├── psychology_bot_complete.py  # бот: меню, тесты, ИИ, оплата
 ├── check_secrets.py            # проверка переменных окружения
+├── diagnose.py                 # диагностика Telegram API и вебхука
 ├── articles.json               # статьи
 ├── exercises.json              # упражнения
 ├── Procfile                    # команда запуска для хостинга
@@ -135,12 +137,20 @@ psybot/
 
 ```bash
 python check_secrets.py
+python diagnose.py          # getMe, вебхук, конфликты getUpdates
 python -m py_compile psychology_bot_complete.py
 tail -f psybot.log
 ```
 
 Типовые проблемы:
 
+- **`/menu` и `/pay` не отвечают** — запущена старая версия кода. Отправьте боту
+  `/version`: новая версия отвечает `Psybot v1.2.0`. В логах при старте должно
+  быть `Starting Psybot v1.2.0`.
+- **409 Conflict в логах** — запущено два экземпляра бота (локально и на
+  сервере). Оставьте один.
+- **Установлен вебхук** — polling не получает обновления. Запустите
+  `python diagnose.py`, при необходимости `python diagnose.py --delete-webhook`.
 - **Бот не отвечает** — проверьте `TELEGRAM_BOT_TOKEN` и что запущен только
   один экземпляр (иначе конфликт `getUpdates`).
 - **Ошибка ЮKassa 401** — неверные `shopId` / секретный ключ.
